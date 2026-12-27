@@ -2012,6 +2012,27 @@ bool SafeReadDateNext(uintptr_t gs, eu4::DecodedDate& out) {
     }
 }
 
+__declspec(noinline) void RequestBenchmarkExit() {
+    // Let EU4 unwind the main loop and stop its workers before DLL detach.
+    HWND window = GetActiveWindow();
+    if (window) window = GetAncestor(window, GA_ROOTOWNER);
+    if (!window) {
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM data) -> BOOL {
+            if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+            *reinterpret_cast<HWND*>(data) = hwnd;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&window));
+    }
+    DWORD owner = 0;
+    const bool posted = window && GetWindowThreadProcessId(window, &owner) == GetCurrentThreadId()
+                     && owner == GetCurrentProcessId() && PostMessageW(window, WM_CLOSE, 0, 0);
+    char ebuf[180];
+    sprintf_s(ebuf, EU4_PERF_LOG_PREFIX " [AutoExit] Reached auto_exit_days=%u (total=%.2fs); WM_CLOSE %s.",
+              g_cfg.auto_exit_days, g_bench.total_ms / 1000.0, posted ? "posted" : "failed");
+    LogLine(g_cfg.log_path, ebuf);
+    eng::log::FlushAll();
+}
+
 uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3, uint64_t a4) {
     eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(gs));
     eu4_frame::NotifySimulationActive();
@@ -2091,30 +2112,18 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
         LogLine(g_cfg.csv_path, line);
     }
 
-    if (dt.day == 1 || (g_bench.days % 30) == 0) {
+    const bool finish = g_cfg.auto_exit_days > 0 && g_bench.days == g_cfg.auto_exit_days;
+    if (finish || dt.day == 1 || (g_bench.days % 30) == 0) {
         if (g_cfg.log_bench) {
-            WriteAccelSummary();
+            if (finish) FlushAccelSummary();
+            else WriteAccelSummary();
             mt_custom::FlushMtCustomStats();
         }
         if (g_cfg.deep_xray) {
             eu4_xray::WriteDeepXRayReport();
         }
     }
-    if (g_cfg.auto_exit_days > 0 && g_bench.days >= g_cfg.auto_exit_days) {
-        if (g_cfg.log_bench) {
-            WriteAccelSummary();
-            mt_custom::FlushMtCustomStats();
-        }
-        if (g_cfg.deep_xray) {
-            eu4_xray::WriteDeepXRayReport();
-        }
-        char ebuf[180];
-        sprintf_s(ebuf, EU4_PERF_LOG_PREFIX " [AutoExit] Reached auto_exit_days=%u (total=%.2fs); flushing logs & exiting.",
-                  g_cfg.auto_exit_days, g_bench.total_ms / 1000.0);
-        LogLine(g_cfg.log_path, ebuf);
-        eng::log::FlushAll();
-        ExitProcess(0);
-    }
+    if (finish) RequestBenchmarkExit();
     return ret;
 }
 
