@@ -17,6 +17,7 @@
 #include "zip_accel.h"
 #include "mp_transfer_accel.h"
 #include "sim_cache.h"
+#include "defined_text_index.h"
 #include "ai_fm_action_index.h"
 #include "var_simd_avx2.h"
 #include "async_log.h"
@@ -1910,6 +1911,25 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 printf("[PASS] ProvIconLeakGuard (display, comparison, body drift)\n");
+            }
+        }
+        {
+            eu4_sigs::DefinedTextSearchSpec search{};
+            const auto image = reinterpret_cast<uintptr_t>(vimg.data());
+            if (eu4_sigs::ResolveDefinedTextSearch(image, false, search) != is_steam_pe) {
+                printf("[FAIL] DefinedTextIndex build selection\n");
+                return 1;
+            }
+            if (is_steam_pe) {
+                const uint32_t site = search.rva;
+                vimg[site + 0x20] ^= 1;
+                const bool accepted = eu4_sigs::ResolveDefinedTextSearch(image, false, search);
+                vimg[site + 0x20] ^= 1;
+                if (accepted || search.rva) {
+                    printf("[FAIL] DefinedTextIndex function drift accepted\n");
+                    return 1;
+                }
+                printf("[PASS] DefinedTextIndex (site, body drift)\n");
             }
         }
         if (is_steam_pe && (!found_steam || steam_fn_rva != 0x1661F50u || steam_nagle_rva != 0x166201Au)) {
