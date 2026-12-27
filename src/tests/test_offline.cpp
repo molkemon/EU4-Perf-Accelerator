@@ -1880,6 +1880,38 @@ int main(int argc, char** argv) {
             reinterpret_cast<uintptr_t>(vimg.data()), false, steam_fn_rva, steam_nagle_rva);
         const bool is_steam_pe = (nt->OptionalHeader.SizeOfImage == 0x25E0000u && nt->FileHeader.TimeDateStamp == 0x66FE6AB9u);
         const bool is_gog_pe   = (nt->OptionalHeader.SizeOfImage == 0x25C3000u && nt->FileHeader.TimeDateStamp == 0x6915E11Fu);
+        {
+            eu4_sigs::ProvIconLeakGuardSpec icons{};
+            const auto image = reinterpret_cast<uintptr_t>(vimg.data());
+            if (eu4_sigs::ResolveProvIconLeakGuard(image, false, icons) != is_steam_pe) {
+                printf("[FAIL] ProvIconLeakGuard build selection\n");
+                return 1;
+            }
+            if (is_steam_pe) {
+                const uint32_t site = icons.rva;
+                const auto* code = icons.after;
+                int32_t exit_delta = 0;
+                std::memcpy(&exit_delta, code + 25, sizeof(exit_delta));
+                if (!site || site + 0xA49u > vimg.size() ||
+                    std::memcmp(icons.before, vimg.data() + site, sizeof(icons.before)) ||
+                    std::memcmp(code, icons.before, 4) || code[3] != 0x74 || 5 + code[4] != 24 ||
+                    std::memcmp(code + 5, icons.before + 5, 17) ||
+                    code[22] != 0xEB || 24 + code[23] != 29 || code[24] != 0xE9 ||
+                    29 + exit_delta != 0xA2E || vimg[site + 0xA48] != 0xC3) {
+                    printf("[FAIL] ProvIconLeakGuard list or exit path changed\n");
+                    return 1;
+                }
+                // A change outside the edited instructions must also disable the optimization.
+                vimg[site + 0xA2E] ^= 1;
+                const bool accepted = eu4_sigs::ResolveProvIconLeakGuard(image, false, icons);
+                vimg[site + 0xA2E] ^= 1;
+                if (accepted || icons.rva) {
+                    printf("[FAIL] ProvIconLeakGuard function drift accepted\n");
+                    return 1;
+                }
+                printf("[PASS] ProvIconLeakGuard (display, comparison, body drift)\n");
+            }
+        }
         if (is_steam_pe && (!found_steam || steam_fn_rva != 0x1661F50u || steam_nagle_rva != 0x166201Au)) {
             printf("[FAIL] Steam MP SendPacket AOB mismatch (found=%d fn=0x%X nagle=0x%X)!\n",
                    found_steam ? 1 : 0, steam_fn_rva, steam_nagle_rva);

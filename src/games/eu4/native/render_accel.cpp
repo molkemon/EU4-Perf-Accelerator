@@ -5,6 +5,7 @@
 #include "gfx_dx9_shadow.h"
 #include "frame_governor.h"
 #include "eu4_rvas.h"
+#include "eu4_sigs.h"
 #include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "async_log.h"
@@ -39,8 +40,6 @@ using FnOpDeleteSized     = void(__fastcall*)(void* ptr, size_t bytes);
 using FnCtryNotifyRel     = void(__fastcall*)(void* ctry, const char* src_loc);
 using FnUpdateDiploCache  = void(__fastcall*)(void* sub_obj, uint8_t a2, uint8_t a3);
 using FnUpdateCtry28C0    = void(__fastcall*)(void* sub_obj);
-using FnProvModStrip      = void(__fastcall*)(void* view, void* a2, void* a3, void* a4, uint8_t rebuild);
-using FnProvModIconCtor   = void*(__fastcall*)(void* self, void* gui, void* a3, void* a4, void* a5);
 
 RenderAccelConfig g_cfg{};
 uintptr_t         g_eu4_base = 0;
@@ -52,15 +51,12 @@ bool              g_govmech_guard_installed = false;
 bool              g_diplo_uaf_guard_installed = false;
 bool              g_bookmark_uaf_guard_installed = false;
 bool              g_sup_indep_guard_installed = false;
-bool              g_prov_icon_leak_guard_installed = false;
 std::atomic<uint64_t> g_diplo_uaf_repaired{0};
 std::atomic<uint64_t> g_bookmark_uaf_guarded{0};
 std::atomic<uint64_t> g_sup_indep_guarded{0};
-std::atomic<uint64_t> g_prov_icon_leaks{0};
 thread_local int32_t  tl_bookmark_diplo_depth  = 0;
 thread_local void*    tl_bookmark_diplo_target = nullptr;
 thread_local bool     tl_bookmark_diplo_failed = false;
-thread_local bool     tl_prov_strip_dry_run    = false;
 
 FnSetScissor        g_orig_scissor        = nullptr;
 FnSetIB             g_orig_ib             = nullptr;
@@ -75,8 +71,6 @@ FnGovMechUi         g_orig_govmech        = nullptr;
 FnDiploAddAct       g_orig_diplo_add      = nullptr;
 FnBookmarkDiploExec g_orig_bookmark_diplo = nullptr;
 FnDepDisable        g_orig_dep_disable    = nullptr;
-FnProvModStrip      g_orig_prov_strip     = nullptr;
-FnProvModIconCtor   g_orig_prov_icon_ctor = nullptr;
 
 struct SupportIndepGuardSpec {
     uint32_t           fn_rva          = 0u;
@@ -98,15 +92,6 @@ struct SupportIndepGuardSpec {
     bool               ready           = false;
 };
 SupportIndepGuardSpec g_sup_guard{};
-
-struct ProvIconLeakGuardSpec {
-    uint32_t        strip_rva = 0u;
-    uint32_t        ctor_rva  = 0u;
-    uint32_t        obj_size  = 0u;
-    FnOpDeleteSized fn_delete = nullptr;
-    bool            ready     = false;
-};
-ProvIconLeakGuardSpec g_prov_icon_guard{};
 
 using ckit::gfx_dx9::VbShadow;
 using ckit::gfx_dx9::TexShadow;
@@ -964,119 +949,6 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
     g_orig_dep_disable(dep, a2, pass_flag);
 }
 
-// CProvinceView::Update calls the modifier strip builder every frame with rebuild=0 (no "modifiers" box, only to compare
-// the modifier list). Every icon is null-guarded before it is allocated except GFX_hostile_attrition and GFX_core_cost:
-// those are constructed first and dropped afterwards, so 3 GUI elements per frame stay in the global element list.
-bool ResolveProvIconLeakGuard(uintptr_t eu4_base, ProvIconLeakGuardSpec& out) {
-    out = ProvIconLeakGuardSpec{};
-    if (!eu4_base) return false;
-
-    sig_engine::PeView pe;
-    if (!pe.InitFromMappedImage(eu4_base, true)) return false;
-
-    const uint32_t str_rva = pe.FindUniqueStringRdata("GFX_hostile_attrition", 22u);
-    if (!str_rva || !pe.text.ptr || pe.text.SpanSize() < 16u) return false;
-
-    const uint8_t* const tb = pe.text.ptr;
-    const uint32_t tva = pe.text.va;
-    const uint32_t tsz = pe.text.SpanSize();
-
-    uint32_t lea_rva = 0u;
-    for (uint32_t i = 0u; i + 7u <= tsz; ++i) {
-        if (tb[i] == 0x48u && tb[i + 1u] == 0x8Du && tb[i + 2u] == 0x15u) {
-            const int64_t tgt = static_cast<int64_t>(tva + i + 7u) + sig_x64::ReadS32(tb + i + 3u);
-            if (tgt == static_cast<int64_t>(str_rva)) {
-                if (lea_rva) return false;
-                lea_rva = tva + i;
-            }
-        }
-    }
-    if (!lea_rva) return false;
-
-    uint32_t fn_beg = 0u, fn_end = 0u;
-    if (!pe.LookupFunction(lea_rva, fn_beg, fn_end) || fn_beg >= lea_rva || (fn_end - fn_beg) < 0x800u) return false;
-    const uint32_t fn_len = fn_end - fn_beg;
-    const uint8_t* const f = pe.RvaToPtr(fn_beg, fn_len);
-    if (!f) return false;
-
-    const auto call_target = [&](uint32_t off) -> uint32_t {
-        const int64_t tgt = static_cast<int64_t>(fn_beg + off + 5u) + sig_x64::ReadS32(f + off + 1u);
-        return (tgt > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt))) ? static_cast<uint32_t>(tgt) : 0u;
-    };
-
-    // mov ecx, size | call operator new | mov rbx, rax ... lea rdx, "GFX_hostile_attrition" ... mov rcx, rbx | call ctor | mov rbx, rax
-    const uint32_t lea_off = lea_rva - fn_beg;
-    uint32_t obj_size = 0u, ctor_rva = 0u;
-    for (uint32_t i = lea_off > 0x40u ? lea_off - 0x40u : 0u; i + 13u <= lea_off; ++i) {
-        if (f[i] == 0xB9u && f[i + 5u] == 0xE8u && f[i + 10u] == 0x48u && f[i + 11u] == 0x8Bu && f[i + 12u] == 0xD8u) {
-            std::memcpy(&obj_size, f + i + 1u, 4u);
-        }
-    }
-    for (uint32_t i = lea_off + 7u; i + 11u <= fn_len && i < lea_off + 0xA0u; ++i) {
-        if (f[i] == 0x48u && f[i + 1u] == 0x8Bu && f[i + 2u] == 0xCBu && f[i + 3u] == 0xE8u &&
-            f[i + 8u] == 0x48u && f[i + 9u] == 0x8Bu && f[i + 10u] == 0xD8u) {
-            ctor_rva = call_target(i + 3u);
-            break;
-        }
-    }
-    if (!ctor_rva || obj_size < 0x40u || obj_size > 0x400u) return false;
-
-    // The 5th argument decides about the box (cmp [rbp+70h], r15b | je), the ctor serves only the two unguarded icons, and
-    // sized operator delete is seen both after a destructor (mov edx, size | mov rcx, rbx) and after a std::string bounds check.
-    uint32_t flag_tests = 0u, ctor_calls = 0u, delete_rva = 0u;
-    bool delete_confirmed = false;
-    for (uint32_t i = 0u; i + 16u <= fn_len; ++i) {
-        if (f[i] == 0x44u && f[i + 1u] == 0x38u && f[i + 2u] == 0x7Du && f[i + 3u] == 0x70u && f[i + 4u] == 0x74u) ++flag_tests;
-        if (f[i] == 0xE8u && call_target(i) == ctor_rva) ++ctor_calls;
-        if (!delete_rva && f[i] == 0xBAu && f[i + 5u] == 0x48u && f[i + 6u] == 0x8Bu && f[i + 7u] == 0xCBu && f[i + 8u] == 0xE8u) {
-            delete_rva = call_target(i + 8u);
-        }
-        if (delete_rva && f[i] == 0x48u && f[i + 1u] == 0x83u && f[i + 2u] == 0xF8u && f[i + 3u] == 0x1Fu &&
-            f[i + 4u] == 0x0Fu && f[i + 5u] == 0x87u && f[i + 10u] == 0xE8u && call_target(i + 10u) == delete_rva) {
-            delete_confirmed = true;
-        }
-    }
-    if (flag_tests != 1u || ctor_calls != 2u || !delete_confirmed) return false;
-
-    out.strip_rva = fn_beg;
-    out.ctor_rva  = ctor_rva;
-    out.obj_size  = obj_size;
-    out.fn_delete = reinterpret_cast<FnOpDeleteSized>(eu4_base + delete_rva);
-    out.ready     = true;
-    return true;
-}
-
-void __fastcall Hook_ProvModStrip(void* view, void* a2, void* a3, void* a4, uint8_t rebuild) {
-    const bool prev = tl_prov_strip_dry_run;
-    tl_prov_strip_dry_run = (rebuild == 0u);
-    g_orig_prov_strip(view, a2, a3, a4, rebuild);
-    tl_prov_strip_dry_run = prev;
-}
-
-// In a dry run the caller only uses the result behind `if (box)`, and box is null: hand the raw block back and build nothing.
-void* __fastcall Hook_ProvModIconCtor(void* self, void* gui, void* a3, void* a4, void* a5) {
-    if (!tl_prov_strip_dry_run || !g_prov_icon_guard.ready) return g_orig_prov_icon_ctor(self, gui, a3, a4, a5);
-    if (self) g_prov_icon_guard.fn_delete(self, g_prov_icon_guard.obj_size);
-    if (g_prov_icon_leaks.fetch_add(1u, std::memory_order_relaxed) == 0u && g_cfg.log_path[0]) {
-        eng::log::AppendLinePath(g_cfg.log_path, EU4_PERF_LOG_PREFIX " [ProvIconLeakGuard] Prevented the first leaked province modifier icon");
-    }
-    return nullptr;
-}
-
-template <typename HookFn, typename FnPtr>
-bool InstallResolved(const char* name, uintptr_t addr, HookFn hook, FnPtr& out_orig) {
-    const uint8_t* fn_bytes = reinterpret_cast<const uint8_t*>(addr);
-    const size_t near_len = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 5u);
-    const size_t abs_len  = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 14u);
-    void* orig = nullptr;
-    if (near_len < 5u || !eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 15u,
-                                                        reinterpret_cast<void*>(hook), &orig)) {
-        return false;
-    }
-    out_orig = reinterpret_cast<FnPtr>(orig);
-    return true;
-}
-
 template <typename FnPtr>
 inline bool SwapDataTableSlot(uintptr_t slot_rva, uintptr_t expected_rva, FnPtr detour, FnPtr* out_orig) {
     return ckit::gfx_dx9::SwapDataTableSlot(g_eu4_base, slot_rva, expected_rva, detour, out_orig);
@@ -1177,15 +1049,15 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
         }
     }
 
-    if (cfg.prov_icon_leak_guard && ResolveProvIconLeakGuard(eu4_base, g_prov_icon_guard)) {
-        // The strip hook alone changes nothing, so a failed second install is harmless.
-        g_prov_icon_leak_guard_installed =
-            InstallResolved("ProvModStrip", eu4_base + g_prov_icon_guard.strip_rva, &Hook_ProvModStrip, g_orig_prov_strip) &&
-            InstallResolved("ProvModIconCtor", eu4_base + g_prov_icon_guard.ctor_rva, &Hook_ProvModIconCtor, g_orig_prov_icon_ctor);
-    }
+    const bool want_icon_guard = cfg.enabled && cfg.prov_icon_leak_guard;
+    eu4_sigs::ProvIconLeakGuardSpec icons{};
+    const bool icon_guard_installed = want_icon_guard &&
+        eu4_sigs::ResolveProvIconLeakGuard(eu4_base, true, icons) &&
+        eng::patch::InstallCodeBytesPatch("ProvIconLeakGuard", eu4_base + icons.rva,
+                                          icons.before, icons.after, sizeof(icons.before));
 
     if (cfg.log_path[0]) {
-        char buf[460];
+        char buf[420];
         sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, ProvIconLeakGuard=%s",
                   g_d3d9_installed ? "OK" : "OFF",
                   g_outliner_installed ? "OK" : "OFF",
@@ -1195,14 +1067,13 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                   g_diplo_uaf_guard_installed ? "OK" : "OFF",
                   g_bookmark_uaf_guard_installed ? "OK" : "OFF",
                   g_sup_indep_guard_installed ? "OK" : "OFF",
-                  g_prov_icon_leak_guard_installed ? "OK" : "OFF");
+                  icon_guard_installed ? "OK" : (want_icon_guard ? "SKIP" : "OFF"));
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_d3d9_installed || g_vsync_installed || g_outliner_installed ||
            g_govmech_guard_installed || g_diplo_uaf_guard_installed ||
-           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed ||
-           g_prov_icon_leak_guard_installed;
+           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed || icon_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {
@@ -1228,7 +1099,6 @@ void ShutdownRenderAccel(bool process_terminating) {
     g_govmech_guard_installed = false;
     g_diplo_uaf_guard_installed = false;
     g_sup_indep_guard_installed = false;
-    g_prov_icon_leak_guard_installed = false;
 }
 
 }
