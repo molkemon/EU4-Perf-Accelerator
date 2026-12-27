@@ -10,6 +10,7 @@ struct RenderAccelConfig {
     bool disable_vsync_stall = false;
     bool gov_mech_guard      = true;
     bool diplo_uaf_guard     = true;
+    bool prov_icon_leak_guard = true;
     uint32_t outliner_min_ms = 100u;
     char log_path[512]       = {};
 };
