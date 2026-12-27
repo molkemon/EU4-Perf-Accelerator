@@ -143,6 +143,8 @@
       - **`DiploUAFGuard`**（`CDiplomacyManager::AddActiveRelation`）：重复激活外交关系被拒绝并销毁后，原版未清理已写入双方国家外交表中的失效 `CRelation*` 悬空指针。现自动定位并替换为存活关系指针，杜绝悬空 UAF。
       - **`BookmarkDiploUAFGuard`**（`CBookmarkDiplomacyCommand`）：历史/书签依赖关系添加失败销毁后，历史命令槽位仍保留已释放的 `CDependency*` 悬空指针，在切换剧本时间线或退回大厅时触发 UAF。现校验虚表归属并在失败时自动置空。
       - **`ObsCrashGuard`**（观战模式政体机制 UI）：拦截原版观战模式下刷新政体机制界面时的空指针解引用闪退。
+26. **原版 EU4 1.37.5 省份界面 GUI 对象泄漏修复**
+    - **`ProvIconLeakGuard`**（`CProvinceView`）原版每帧比对省份修正时，先创建核心化花费和敌军损耗图标，再检查容器，导致未挂载的图标不断累积。现仅在有容器时创建。默认开启（`[guards]` 下的 `prov_icon_leak_guard = 1`）。感谢 [molkemon（PR #8）](https://github.com/nsYW/EU4-Perf-Accelerator/pull/8) 定位问题。
 
 ---
 

@@ -5,6 +5,7 @@
 #include "gfx_dx9_shadow.h"
 #include "frame_governor.h"
 #include "eu4_rvas.h"
+#include "eu4_sigs.h"
 #include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "async_log.h"
@@ -1048,9 +1049,16 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
         }
     }
 
+    const bool want_icon_guard = cfg.enabled && cfg.prov_icon_leak_guard;
+    eu4_sigs::ProvIconLeakGuardSpec icons{};
+    const bool icon_guard_installed = want_icon_guard &&
+        eu4_sigs::ResolveProvIconLeakGuard(eu4_base, true, icons) &&
+        eng::patch::InstallCodeBytesPatch("ProvIconLeakGuard", eu4_base + icons.rva,
+                                          icons.before, icons.after, sizeof(icons.before));
+
     if (cfg.log_path[0]) {
         char buf[420];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s",
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, ProvIconLeakGuard=%s",
                   g_d3d9_installed ? "OK" : "OFF",
                   g_outliner_installed ? "OK" : "OFF",
                   cfg.outliner_min_ms,
@@ -1058,13 +1066,14 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                   g_govmech_guard_installed ? "OK" : "OFF",
                   g_diplo_uaf_guard_installed ? "OK" : "OFF",
                   g_bookmark_uaf_guard_installed ? "OK" : "OFF",
-                  g_sup_indep_guard_installed ? "OK" : "OFF");
+                  g_sup_indep_guard_installed ? "OK" : "OFF",
+                  icon_guard_installed ? "OK" : (want_icon_guard ? "SKIP" : "OFF"));
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_d3d9_installed || g_vsync_installed || g_outliner_installed ||
            g_govmech_guard_installed || g_diplo_uaf_guard_installed ||
-           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed;
+           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed || icon_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {

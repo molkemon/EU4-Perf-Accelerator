@@ -4066,6 +4066,48 @@ bool RunResolveInternal(uintptr_t module_base,
 
 }
 
+bool ResolveProvIconLeakGuard(uintptr_t module_base, bool live, ProvIconLeakGuardSpec& out) {
+    out = {};
+    sig_engine::PeView pe;
+    if (!module_base || !pe.InitFromMappedImage(module_base, live) ||
+        pe.timestamp != 0x66FE6AB9u || pe.size_of_image != 0x025E0000u) return false;
+
+    constexpr char attrition[] = "GFX_hostile_attrition";
+    constexpr char core[] = "GFX_core_cost";
+    const uint32_t fn = sig_engine::ResolveUniqueStringFn(pe, attrition, sizeof(attrition));
+    uint32_t begin = 0, end = 0;
+    if (!fn || !pe.LookupFunction(fn, begin, end) || begin != fn || end - begin != 0x11C6u) return false;
+    const auto* body = pe.RvaToPtr(begin, end - begin);
+    if (!body || sig_engine::Fnv1a64(body, end - begin) != 0x8E845BA9FAE3E9C4ULL) return false;
+    const uint32_t core_name = sig_engine::DecodeRel32Target(pe, fn + 0xBBDu, 4u, 8u);
+    const auto* name = pe.RvaToPtr(core_name, sizeof(core));
+    if (!core_name || !name || std::memcmp(name, core, sizeof(core)) != 0) return false;
+
+    // Steam 1.37.5. Only a missing modifiers box takes this edge, after
+    // list comparison data is ready and before the two icon temporaries exist.
+    constexpr uint32_t site = 0x753u;
+    constexpr uint32_t epilogue = 0x1181u;
+    constexpr size_t padding = 22u;
+    constexpr uint8_t expected[] = {0x4D, 0x85, 0xFF, 0x74, 0x7D};
+    constexpr uint8_t nop[] = {0x0F, 0x1F, 0x80, 0, 0, 0, 0};
+    static_assert(padding + sizeof(nop) == sizeof(out.before));
+    if (std::memcmp(body + site, expected, sizeof(expected)) != 0 ||
+        std::memcmp(body + site + padding, nop, sizeof(nop)) != 0) return false;
+
+    out.rva = fn + site;
+    std::memcpy(out.before, body + site, sizeof(out.before));
+    std::memcpy(out.after, out.before, sizeof(out.after));
+    // Nonempty lists step over the alignment slot. The no-box edge uses
+    // that slot to reach the original register restore and return.
+    out.after[4] = static_cast<uint8_t>(padding + 2u - sizeof(expected));
+    out.after[padding] = 0xEB;
+    out.after[padding + 1] = 5;
+    out.after[padding + 2] = 0xE9;
+    constexpr int32_t distance = epilogue - site - sizeof(out.after);
+    std::memcpy(out.after + padding + 3, &distance, sizeof(distance));
+    return true;
+}
+
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,

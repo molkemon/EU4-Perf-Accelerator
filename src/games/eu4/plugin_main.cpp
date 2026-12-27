@@ -720,8 +720,10 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
             rcfg.disable_vsync_stall = ren_ok && ini_doc.GetBool("universal", "disable_vsync_stall", false);
             rcfg.gov_mech_guard      = !dis_render && (!used_dyn_sigs || sig_rep.caps.gov_mech_guard);
             rcfg.diplo_uaf_guard     = ren_ok;
+            rcfg.prov_icon_leak_guard = !dis_render && ini_doc.GetBool(
+                "guards", "prov_icon_leak_guard", ini_doc.GetBool("universal", "fast_province_modifier_icons", true));
             rcfg.enabled             = rcfg.d3d9_state_dedup || rcfg.outliner_throttle || rcfg.disable_vsync_stall ||
-                                       rcfg.gov_mech_guard || rcfg.diplo_uaf_guard;
+                                       rcfg.gov_mech_guard || rcfg.diplo_uaf_guard || rcfg.prov_icon_leak_guard;
             strncpy_s(rcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.render = eu4_render::InitRenderAccel(eu4_base, rcfg);
 

@@ -143,6 +143,8 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
       - **`DiploUAFGuard`** (`CDiplomacyManager::AddActiveRelation`): Leaves dangling `CRelation*` pointers inside both countries' diplomacy tables when a duplicate active relation is rejected and deleted. Fixed by replacing the dead pointer with the live `CRelation*` in both countries' tables.
       - **`BookmarkDiploUAFGuard`** (`CBookmarkDiplomacyCommand`): Retains a freed `CDependency*` pointer in a history command slot after a failed `AddDependency`, causing UAF when switching bookmarks/start dates or returning to the lobby. Fixed by validating vtable ownership and nulling failed slots.
       - **`ObsCrashGuard`** (`CGovernmentMechanicsView` in observe mode): Guards against vanilla null-pointer crashes when updating government mechanics UI panels in observer mode.
+26. **Vanilla EU4 1.37.5 Province View GUI Object Leak**
+    - **`ProvIconLeakGuard`** (`CProvinceView`). Each frame, EU4 creates core cost and hostile attrition icons before checking for a container, leaving unattached icons in the GUI list. The fix checks first. Enabled by default with `prov_icon_leak_guard = 1` under `[guards]`. Thanks to [molkemon (PR #8)](https://github.com/nsYW/EU4-Perf-Accelerator/pull/8) for identifying the cause.
 
 ---
 

@@ -5,6 +5,14 @@
 
 namespace eu4_sigs {
 
+struct ProvIconLeakGuardSpec {
+    uint32_t rva = 0;
+    uint8_t before[29]{};
+    uint8_t after[29]{};
+};
+
+bool ResolveProvIconLeakGuard(uintptr_t module_base, bool live, ProvIconLeakGuardSpec& out);
+
 struct SubsystemCaps {
     bool core_engine       = false;
     bool var_accel         = false;
