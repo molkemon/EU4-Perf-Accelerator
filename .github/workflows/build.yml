@@ -91,6 +91,7 @@ jobs:
           Get-Item "dist\*.zip","dist\SHA256SUMS.txt" | Format-Table Name,Length
 
       - name: Attest Build Provenance (Sigstore/SLSA Trusted UTC Timestamp)
+        if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/EU4-Perf-Accelerator-win64.zip
