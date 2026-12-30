@@ -7,6 +7,7 @@
 #include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "async_log.h"
+#include "hook_util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -24,6 +25,7 @@ using FnTopBarUpdate    = void(__fastcall*)(void* top_bar);
 using FnHREStripUpdate  = void(__fastcall*)(void* idler);
 using FnUpdateSession   = uint8_t(__fastcall*)(void* app);
 using FnGameStateUpdate = void(__fastcall*)(void* game_state, float dt);
+using FnRunCallbacks    = void(__cdecl*)(void* context);
 
 FrameGovernorConfig     g_cfg{};
 uintptr_t               g_eu4_base = 0;
@@ -37,6 +39,7 @@ bool g_alert_hooked    = false;
 bool g_topbar_hooked   = false;
 bool g_hrestrip_hooked = false;
 bool g_session_hooked  = false;
+bool g_online_hooked   = false;
 
 FnAppUpdate      g_orig_app_update      = nullptr;
 FnYieldRender    g_orig_yield           = nullptr;
@@ -46,6 +49,7 @@ FnAlertMgrUpdate g_orig_alert_update    = nullptr;
 FnTopBarUpdate   g_orig_topbar_update   = nullptr;
 FnHREStripUpdate g_orig_hrestrip_update = nullptr;
 FnUpdateSession  g_orig_update_session  = nullptr;
+FnRunCallbacks   g_orig_run_callbacks   = nullptr;
 
 std::atomic<uint64_t> g_yield_calls{0};
 std::atomic<uint64_t> g_yield_skipped{0};
@@ -59,6 +63,7 @@ std::atomic<uint64_t> g_fg_topbar_skipped{0};
 std::atomic<uint64_t> g_fg_hrestrip_skipped{0};
 std::atomic<uint64_t> g_fg_outliner_skipped{0};
 std::atomic<uint64_t> g_multi_tick_batched{0};
+std::atomic<uint64_t> g_online_callbacks_skipped{0};
 std::atomic<uint64_t> g_last_render_done_us{0};
 
 thread_local void*   tl_active_idler   = nullptr;
@@ -403,6 +408,49 @@ void __fastcall Hook_InGameRender(void* idler) {
     }
 }
 
+// A game of one person that is running: not paused, no menu, no lobby, nobody can join.
+bool IsLocalGameRunning() {
+    if (!g_eu4_base) return false;
+    uintptr_t gs = 0, idler = 0, app = 0, session = 0;
+    int32_t   human_cnt = 2, frontend = 1, session_kind = 0;
+    uint8_t   started = 0, paused = 1, network = 1;
+    return eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_GameState, gs) && gs &&
+           eu4::SafeReadPod(gs + 0x7484u, started) && started != 0u &&
+           eu4::SafeReadPod(gs + 0x747Cu, frontend) && frontend == 0 &&
+           eu4::SafeReadPod(gs + 0x1ED1u, paused) && paused == 0u &&
+           eu4::SafeReadPod(gs + 0xA60u, human_cnt) && human_cnt <= 1 &&
+           eu4::SafeReadPod(gs + eu4::OFF_GameState_HasRender, idler) && idler &&
+           eu4::SafeReadPod(idler + 0x19F1u, network) && network == 0u &&
+           eu4::SafeReadPod(idler + 0x330u, app) && app &&
+           eu4::SafeReadPod(app + 0x370u, session) && session &&
+           eu4::SafeReadPod(session + 0x4Cu, session_kind) && session_kind == 2;
+}
+
+// POPS_RunCallbacks polls the network with a timeout of 1 ms and sleeps through it whenever nothing arrives. The main
+// loop calls it twice per round, also for every picture inside a day: over 2 ms of waiting each time.
+// Main thread only: both calls (app frame, scene update) come from there.
+void __cdecl Hook_RunCallbacks(void* context) {
+    struct Last { void* context; double ms; };
+    static Last last[4]{};
+    static size_t next = 0u;
+
+    const double now = g_gov.NowMs();
+    Last* slot = nullptr;
+    for (Last& l : last) {
+        if (l.context == context && context != nullptr) { slot = &l; break; }
+    }
+    if (slot && now >= slot->ms && now - slot->ms < g_cfg.online_callbacks_ms && IsLocalGameRunning()) {
+        g_online_callbacks_skipped.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    if (!slot) {
+        slot = &last[next++ % 4u];
+        slot->context = context;
+    }
+    slot->ms = now;
+    g_orig_run_callbacks(context);
+}
+
 uint8_t __fastcall Hook_UpdateSession(void* app) {
     uint8_t ret = g_orig_update_session(app);
 
@@ -565,10 +613,20 @@ bool InitFrameGovernor(uintptr_t eu4_base, const FrameGovernorConfig& cfg) {
             eu4_base, eu4::kHookUpdateSession, &Hook_UpdateSession, &g_orig_update_session);
     }
 
+    if (g_cfg.online_callbacks_ms > 0.0) {
+        void* orig = nullptr;
+        const uintptr_t slot = perf_hook::ResolveIatSlotSafe(eu4_base, "pops_api.dll", "POPS_RunCallbacks");
+        if (slot && perf_hook::SafeReadBytes(slot, &orig, sizeof(orig)) && orig) {
+            g_orig_run_callbacks = reinterpret_cast<FnRunCallbacks>(orig);
+            g_online_hooked = perf_hook::InstallIatHook("IAT!POPS_RunCallbacks", eu4_base, "pops_api.dll", "POPS_RunCallbacks",
+                                                        reinterpret_cast<void*>(&Hook_RunCallbacks), &orig);
+        }
+    }
+
     if (g_cfg.log_path[0]) {
-        char buf[448];
+        char buf[512];
         _snprintf_s(buf, sizeof(buf), _TRUNCATE,
-            EU4_PERF_LOG_PREFIX " [FrameGovernor] Speed5=%s (yield=%.0fms), FgDecouple=%s (%.0fms, grace=%ums | Idle=%s Alert=%s TopBar=%s HRE=%s), MultiTick=%s (max=%d, Sess=%s), BgUnthrottle=%s (App=%s Yield=%s Render=%s)",
+            EU4_PERF_LOG_PREFIX " [FrameGovernor] Speed5=%s (yield=%.0fms), FgDecouple=%s (%.0fms, grace=%ums | Idle=%s Alert=%s TopBar=%s HRE=%s), MultiTick=%s (max=%d, Sess=%s), BgUnthrottle=%s (App=%s Yield=%s Render=%s), OnlineCallbacks=%s (%.0fms)",
             g_cfg.speed5_governor ? "ON" : "OFF",
             g_cfg.speed5_yield_ms,
             g_cfg.fg_speed5_decouple ? "ON" : "OFF",
@@ -584,13 +642,15 @@ bool InitFrameGovernor(uintptr_t eu4_base, const FrameGovernorConfig& cfg) {
             g_cfg.unthrottle_background ? "ON" : "OFF",
             g_app_hooked ? "OK" : "OFF",
             g_yield_hooked ? "OK" : "OFF",
-            g_render_hooked ? "OK" : "OFF");
+            g_render_hooked ? "OK" : "OFF",
+            g_online_hooked ? "OK" : "OFF",
+            g_cfg.online_callbacks_ms);
         eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 
     return g_app_hooked || g_yield_hooked || g_render_hooked ||
            g_idle_hooked || g_alert_hooked || g_topbar_hooked ||
-           g_hrestrip_hooked || g_session_hooked;
+           g_hrestrip_hooked || g_session_hooked || g_online_hooked;
 }
 
 void ShutdownFrameGovernor(bool process_terminating) {
@@ -607,6 +667,7 @@ void ShutdownFrameGovernor(bool process_terminating) {
     g_topbar_hooked   = false;
     g_hrestrip_hooked = false;
     g_session_hooked  = false;
+    g_online_hooked   = false;
 }
 
 FrameGovernorStats GetFrameGovernorStats() {
@@ -623,6 +684,7 @@ FrameGovernorStats GetFrameGovernorStats() {
     s.fg_hrestrip_skipped   = g_fg_hrestrip_skipped.load(std::memory_order_relaxed);
     s.fg_outliner_skipped   = g_fg_outliner_skipped.load(std::memory_order_relaxed);
     s.multi_tick_batched    = g_multi_tick_batched.load(std::memory_order_relaxed);
+    s.online_callbacks_skipped = g_online_callbacks_skipped.load(std::memory_order_relaxed);
     return s;
 }
 

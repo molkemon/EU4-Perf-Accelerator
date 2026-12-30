@@ -18,6 +18,9 @@ struct FrameGovernorConfig {
 
     bool     speed5_multi_tick = false;
     int32_t  speed5_max_batch = 3;
+
+    // Least time between two POPS_RunCallbacks (Paradox online services) while a single-player game runs; 0 = as the game does.
+    double   online_callbacks_ms = 100.0;
 };
 
 struct FrameGovernorStats {
@@ -33,6 +36,7 @@ struct FrameGovernorStats {
     uint64_t fg_hrestrip_skipped = 0;
     uint64_t fg_outliner_skipped = 0;
     uint64_t multi_tick_batched = 0;
+    uint64_t online_callbacks_skipped = 0;
 };
 
 void NotifySimulationActive();

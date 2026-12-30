@@ -635,8 +635,10 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
             fcfg.fg_idle_grace_ms      = static_cast<uint32_t>(ini_doc.GetInt("universal", "fg_idle_grace_ms", 400));
             fcfg.speed5_multi_tick     = dec_ok && ini_doc.GetBool("universal", "speed5_multi_tick", false);
             fcfg.speed5_max_batch      = ini_doc.GetInt("universal", "speed5_max_batch", 3);
+            fcfg.online_callbacks_ms   = static_cast<double>(fg_ok ? ini_doc.GetIntClamped("universal", "online_callbacks_ms", 100, 0, 1000) : 0);
             fcfg.enabled               = fcfg.speed5_governor || fcfg.unthrottle_background ||
-                                         fcfg.fg_speed5_decouple || fcfg.speed5_multi_tick;
+                                         fcfg.fg_speed5_decouple || fcfg.speed5_multi_tick ||
+                                         fcfg.online_callbacks_ms > 0.0;
             fcfg.speed5_yield_ms       = static_cast<double>(ini_doc.GetInt("universal", "speed5_yield_ms", 25));
             strncpy_s(fcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.frame_gov = eu4_frame::InitFrameGovernor(eu4_base, fcfg);
